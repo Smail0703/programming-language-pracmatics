@@ -94,7 +94,142 @@ Pemilihan tiga acuan di atas dibagi sesuai fungsinya: **JLS Chapter 8** menangan
 | **RULE-08** | *Method* `abstract` hanya boleh di `abstract class` tanpa *body* (`;`); *method* non-`abstract` wajib punya *body* `{ ... }` | Oracle JLS §8.1.1.1, §8.4.3.1, §8.4.7 | `class_decl` (`modifiers`), `method_decl` (`modifiers`, `(block \| ";")`) |
 
 ## 4. Rancangan DSL
-*(Akan dilengkapi pada tahap dokumentasi & implementasi)*
+
+### 4.1 Gambaran Umum
+Class Structure Validator DSL adalah bahasa deklaratif untuk menuliskan **kerangka (*skeleton*) sebuah *class* bergaya Java**, yaitu nama *class*, field, *constructor*, dan *method* beserta *modifier*-nya. Program DSL tidak dieksekusi. Ia diperiksa oleh validator yang melaporkan apakah struktur *class* sesuai dengan 8 rule (RULE-01 s.d. RULE-08) yang bersumber dari Oracle Code Conventions, JLS Chapter 8, dan Checkstyle.
+
+### 4.2 Ruang Lingkup
+| Termasuk (*in scope*) | Tidak termasuk (*out of scope*) |
+| :--- | :--- |
+| Satu atau lebih deklarasi `class` per berkas | `interface`, `enum`, `record`, *nested/inner class* |
+| Field (dengan *modifier*, tipe, dan *initializer* opsional) | *Generics*, *annotation*, `extends`/`implements`, `package`/`import` |
+| *Constructor* dan *method* beserta parameter | Analisis isi *body* *method* (logika, ekspresi, alur kontrol) |
+| *Modifier*: `public`, `protected`, `private`, `static`, `final`, `abstract` | *Modifier* lain (`synchronized`, `volatile`, `native`, dst.) |
+| Tipe: primitif dan nama *class* | Pengecekan keberadaan tipe |
+
+**Alasan:** seluruh rule hanya bergantung pada *struktur deklarasi*, bukan perilaku program. *Body* *method* diperlakukan sebagai blok buram (*opaque block*) berisi kurung kurawal seimbang. Ini menjaga *grammar* tetap ringkas dan fokus pada domain.
+
+### 4.3 Paradigma dan Pendekatan
+DSL ini adalah **DSL eksternal** (memiliki sintaks sendiri dan diurai oleh parser sendiri), dengan sintaks yang sengaja dibuat mirip Java agar mudah dibaca dan ditulis. Pemrosesannya terdiri atas dua lapis:
+
+- **Lapisan sintaks (CFG):** memastikan teks mengikuti bentuk deklarasi yang sah. Dikerjakan oleh *grammar* Lark.
+- **Lapisan semantik statis:** memeriksa hal yang tidak dapat diungkapkan CFG, seperti duplikasi nama, kecocokan nama *constructor* dengan *class*, urutan anggota, dan konsistensi *modifier*. Dikerjakan oleh *Semantic Analyzer* terhadap AST.
+
+### 4.4 Elemen Bahasa
+
+| Elemen | Bentuk umum | Contoh |
+| :--- | :--- | :--- |
+| Class | `modifiers class IDENT { member* }` | `public abstract class Shape { ... }` |
+| Field | `modifiers type IDENT (= literal)? ;` | `private static int count;` |
+| Constructor | `modifiers IDENT ( params? ) block` | `public Shape(String name) { }` |
+| Method | `modifiers type IDENT ( params? ) (block \| ;)` | `public abstract double area();` |
+| Parameter | `type IDENT`, dipisah koma | `int width, int height` |
+| Komentar | `// ...` dan `/* ... */` (diabaikan) | `// field utama` |
+
+Satu `class_body` berisi anggota (`field_decl`, `constructor_decl`, `method_decl`) dalam **urutan bebas**. *Grammar* sengaja tidak memaksakan urutan, karena urutan yang salah harus dilaporkan sebagai *pelanggaran rule* (RULE-03, RULE-04), bukan sebagai *syntax error*.
+
+### 4.5 Contoh Program DSL
+
+**Input valid:**
+```java
+public abstract class Shape {
+    public static final int MAX_SIDES = 10;
+
+    protected String name;
+    private int id;
+
+    public Shape(String name) { }
+    public Shape(String name, int id) { }
+
+    public abstract double area();
+    public void describe() { }
+    public void describe(String prefix) { }
+}
+```
+
+**Input dengan pelanggaran:**
+```java
+public class Shape {
+    public int total;                // RULE-05: field non-konstanta bersifat public
+    private public int code;         // RULE-01: access modifier ganda
+    public void run() { }
+    private int id;                  // RULE-03: field setelah method
+
+    public Shpe() { }                // RULE-06: nama constructor != nama class
+    public void run() { }            // RULE-07: signature method duplikat
+    public abstract void draw();     // RULE-08: abstract di class non-abstract
+}
+```
+
+### 4.6 Keluaran Validator
+Validator berjalan lewat CLI dan menampilkan satu baris per temuan dengan format:
+
+```
+<berkas>:<baris>: [<KODE-RULE>] <pesan>
+```
+
+Contoh keluaran untuk input pelanggaran di atas:
+```
+sample.cls:2: [RULE-05] Field non-konstanta 'total' tidak boleh public
+sample.cls:3: [RULE-01] Access modifier ganda pada field 'code'
+sample.cls:5: [RULE-03] Field 'id' dideklarasikan setelah method
+sample.cls:7: [RULE-03] Constructor 'Shpe' dideklarasikan setelah method
+sample.cls:7: [RULE-06] Nama constructor 'Shpe' harus sama dengan nama class 'Shape'
+sample.cls:8: [RULE-07] Method 'run()' sudah dideklarasikan sebelumnya
+sample.cls:9: [RULE-08] Method abstract 'draw' hanya boleh berada di abstract class
+```
+
+Di akhir ditampilkan ringkasan jumlah pelanggaran. *Exit code* bernilai `0` bila valid dan `1` bila ada pelanggaran atau *syntax error*, sehingga mudah dipakai dalam skrip atau CI.
+
+Dua kategori kesalahan dibedakan:
+
+| Kategori | Tahap | Contoh |
+| :--- | :--- | :--- |
+| ***Syntax error*** | Parsing (Lark) | Kurung kurawal tidak tertutup, `;` hilang |
+| **Pelanggaran rule** | *Semantic Analysis* | RULE-01 s.d. RULE-08 |
+
+Jika terjadi *syntax error*, analisis semantik tidak dijalankan. Jika parsing berhasil, **semua** pelanggaran dikumpulkan dan dilaporkan sekaligus (tidak berhenti pada temuan pertama).
+
+### 4.7 Arsitektur dan Alur Pemrosesan
+
+```
+  berkas .cls
+      │
+      ▼
+ [1] Parsing (Lark + grammar.lark)  ──► syntax error → laporkan, selesai
+      │ parse tree
+      ▼
+ [2] Transformasi ke AST (Transformer)
+      │ ClassNode, FieldNode, ConstructorNode, MethodNode (+ nomor baris)
+      ▼
+ [3] Semantic Analysis (RULE-01 … RULE-08)
+      │ daftar Violation(rule, baris, pesan)
+      ▼
+ [4] Reporter CLI  ──► cetak laporan + exit code
+```
+
+| Modul | Tanggung jawab |
+| :--- | :--- |
+| `grammar.lark` | Definisi sintaks DSL |
+| `parser` | Memuat *grammar*, menghasilkan *parse tree*, menangkap *syntax error* |
+| `ast` / *transformer* | Mengubah *parse tree* menjadi node AST yang menyimpan nomor baris |
+| `rules` | Satu fungsi/kelas per rule, masing-masing menghasilkan `Violation` |
+| `analyzer` | Menjalankan semua rule atas AST dan mengumpulkan hasil |
+| `cli` | Membaca argumen, memanggil *pipeline*, mencetak laporan |
+
+### 4.8 Keputusan Desain Utama
+1. **Sintaks mirip Java.** Mengurangi kurva belajar dan memudahkan menyalin kerangka *class* nyata.
+2. **Grammar permisif, rule ketat.** Urutan anggota dan urutan *modifier* diterima oleh *grammar* (`modifier*`, `member*`), lalu diperiksa pada *semantic analysis*. Dengan begitu pelanggaran urutan menghasilkan pesan yang jelas, bukan sekadar *syntax error*.
+3. ***Body* *method* opaque.** Hanya kurung kurawal seimbang yang dicek, sehingga validator tidak berubah menjadi parser Java penuh.
+4. **Satu rule, satu modul.** Setiap rule independen dan mudah diuji, sehingga pemetaan ke tabel RULE-01 s.d. RULE-08 dan ke *test case* menjadi langsung.
+5. **Lapor semua pelanggaran sekaligus.** Lebih berguna daripada berhenti pada kesalahan pertama.
+6. **Nomor baris dari parser.** Lark menyimpan `meta.line`, dipakai untuk melaporkan lokasi pelanggaran.
+
+### 4.9 Asumsi dan Batasan
+- Input berupa berkas teks berisi satu atau lebih *class* tingkat atas, tanpa *nesting*. Rule RULE-06 dan RULE-07 berlaku per *class*.
+- Keunikan *method* (RULE-07) ditentukan oleh **nama + urutan tipe parameter** (sesuai JLS §8.4.2), sehingga *return type* tidak ikut dihitung.
+- Tipe tidak diverifikasi keberadaannya (tidak ada *symbol table* lintas *class*).
+- Isi *body* *method* tidak dianalisis.
 
 ## 5. Grammar DSL
 *(Akan dilengkapi pada tahap dokumentasi & implementasi)*
